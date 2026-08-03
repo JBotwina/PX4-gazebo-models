@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+"""Size a Gazebo multirotor's rotors so it hovers in PX4 SITL at a stated mass.
+
+A stock gz model is sized for its own mass. Give it a heavier vehicle and it
+sits on the ground with the motors saturated -- the rotor constants, not the
+mass, are what set thrust. This tool solves those constants from the mass and
+the thrust-to-weight ratio you ask for.
+
+The plant (see MulticopterMotorModel and the PX4 gz_bridge):
+
+    omega   = EC_MIN + u * (EC_MAX - EC_MIN)      rotor speed from throttle u
+    thrust  = motorConstant * omega^2             per rotor
+    torque  = momentConstant * thrust             yaw, per rotor
+
+so hovering at throttle u_h means
+
+    omega_h = EC_MAX / sqrt(T/W)                  with maxRotVelocity = EC_MAX
+    u_h     = (omega_h - EC_MIN) / (EC_MAX - EC_MIN)
+    k       = m * g / (N * omega_h^2)             the number this tool writes
+
+Two subcommands, because they promise different things:
+
+  generate  clone the x500 and rebuild it at your mass. Flies on stock PX4
+            gains: verified in SITL at 12.5x the stock mass.
+  patch     rewrite the rotor constants of a multirotor SDF you already have.
+            Thrust is sized; your inertia is left alone, so the attitude loop
+            is yours to answer for.
+"""
+
+import argparse
+import math
+import os
+import re
+import shutil
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MODELS = HERE / "models"
+
+G = 9.80665
+
+# SIM_GZ_EC_MIN / SIM_GZ_EC_MAX, onto which gz_bridge maps the normalised
+# actuator output verbatim. These are not module defaults: the multirotor
+# airframes set them, e.g. init.d-posix/airframes/4001_gz_x500. Generated
+# models launch under 4001, so generate mode's assumption is guaranteed;
+# patch mode's users pick their own airframe.
+EC_MIN = 150.0
+EC_MAX = 1000.0
+
+# maxRotVelocity is pinned to EC_MAX unconditionally. The omega axis is pure
+# gauge -- rescaling the EC range and motorConstant together leaves the
+# throttle-to-thrust map bit-identical -- so there is nothing to gain by
+# choosing any other value, and one more thing to get wrong.
+MAX_ROT_VELOCITY = EC_MAX
+
+DONOR = "x500"
+DONOR_PROP_DIAMETER = 0.3302  # 13 in, from x500_base's 1345_prop meshes
+
+# Thrust-to-weight actually flown on stock gains, at 25 kg: hover throttle
+# predicted to within 0.05 % at every point, and yaw tracking degrading
+# smoothly towards the low end as authority (momentConstant / omega_hover)
+# falls. Outside this band the tool still does the arithmetic, but nobody has
+# watched the result fly.
+VERIFIED_TW_BAND = (1.2, 3.0)
+
+# Real heavy-lift multirotors sit here. Above the upper bound you are asking a
+# propeller to do something no propeller does.
+REAL_DISC_LOADING = (100.0, 200.0)
+
+MOTOR_PLUGIN = "gz-sim-multicopter-motor-model-system"
+
+# Plugins that mean the vehicle is not a pure multirotor. Sizing every rotor
+# from m*g/N assumes every rotor carries an equal share of the weight, which a
+# wing, a hull, or a different motor model all break.
+NOT_A_MULTIROTOR = {
+    "gz-sim-lift-drag-system": "a wing (lift-drag plugin)",
+    "gz-sim-advanced-lift-drag-system": "a wing (advanced lift-drag plugin)",
+    "gz-sim-hydrodynamics-system": "a hull (hydrodynamics plugin)",
+    "gz-sim-ackermann-steering-system": "wheels (ackermann steering plugin)",
+    "gz-sim-thruster-system": "marine thrusters",
+    "libAirSpeedPlugin.so": "an airspeed sensor (fixed-wing)",
+    "libGenericMotorModelPlugin.so": "GenericMotorModel rotors, not MulticopterMotorModel",
+}
+
+
+class SizingError(Exception):
+    """Anything the user can fix by changing their input."""
+
+
+# --------------------------------------------------------------------------
+# the calculator -- both subcommands are thin wrappers around this
+# --------------------------------------------------------------------------
+
+
+class Sizing:
+    def __init__(self, mass, thrust_to_weight, n_rotors):
+        if mass <= 0:
+            raise SizingError(f"mass must be positive, got {mass}")
+        if n_rotors < 3:
+            raise SizingError(f"a multirotor needs at least 3 rotors, found {n_rotors}")
+        if thrust_to_weight <= 1.0:
+            raise SizingError(
+                f"thrust_to_weight must exceed 1.0 to leave the ground, got {thrust_to_weight}")
+
+        self.mass = mass
+        self.thrust_to_weight = thrust_to_weight
+        self.n_rotors = n_rotors
+
+        self.omega_hover = MAX_ROT_VELOCITY / math.sqrt(thrust_to_weight)
+        if self.omega_hover < EC_MIN:
+            raise SizingError(
+                f"thrust_to_weight {thrust_to_weight:g} puts hover at "
+                f"{self.omega_hover:.0f} rad/s, below SIM_GZ_EC_MIN={EC_MIN:g}: "
+                f"the vehicle cannot throttle down that far. "
+                f"Maximum is {(EC_MAX / EC_MIN) ** 2:.1f}.")
+
+        self.hover_throttle = (self.omega_hover - EC_MIN) / (EC_MAX - EC_MIN)
+        self.motor_constant = mass * G / (n_rotors * self.omega_hover ** 2)
+        self.thrust_per_rotor = mass * G / n_rotors
+        self.max_thrust = n_rotors * self.motor_constant * MAX_ROT_VELOCITY ** 2
+
+    def disc_loading(self, prop_diameter):
+        area = math.pi * (prop_diameter / 2.0) ** 2
+        return self.thrust_per_rotor / area, area
+
+
+def disc_loading_lines(sizing, prop_diameter, inches=None):
+    """The aspirational-propulsion disclaimer, with a number attached."""
+    loading, area = sizing.disc_loading(prop_diameter)
+    label = f'{inches}"' if inches else f"{prop_diameter:.3f} m"
+    lines = [f"Rotor plausibility: {sizing.thrust_per_rotor:.1f} N/rotor on a {label} disc "
+             f"({area:.4f} m^2) = {loading:.0f} N/m^2 disc loading."]
+    lo, hi = REAL_DISC_LOADING
+    if loading > hi:
+        lines.append(f"Real heavy-lift multirotors run {lo:.0f}-{hi:.0f} N/m^2. This is "
+                     f"~{loading / hi:.1f}x past any propeller that exists.")
+        lines.append("Aspirational propulsion: SITL plant sizing, not a buildable aircraft.")
+    else:
+        lines.append(f"Real heavy-lift multirotors run {lo:.0f}-{hi:.0f} N/m^2, "
+                     f"so this rotor is physically plausible.")
+    return lines
+
+
+def envelope_warnings(sizing):
+    out = []
+    lo, hi = VERIFIED_TW_BAND
+    if not lo <= sizing.thrust_to_weight <= hi:
+        out.append(
+            f"thrust_to_weight {sizing.thrust_to_weight:g} is outside the verified envelope. "
+            f"The stock-gains guarantee was flown from T/W {lo:g} to {hi:g}; the arithmetic "
+            f"below holds, but nobody has watched this one fly.")
+    if sizing.hover_throttle > 0.8:
+        out.append(
+            f"hover throttle {sizing.hover_throttle:.3f} exceeds MPC_THR_HOVER's upper bound "
+            f"of 0.8, so PX4 will clamp the hint. A T/W 1.2 vehicle flew anyway -- the hint "
+            f"is feedforward and the velocity loop absorbs the rest -- but the thrust margin "
+            f"is thin. Raise thrust_to_weight if the climb matters.")
+    return out
+
+
+def summary(sizing, prop_diameter=None, prop_inches=None, extra_warnings=()):
+    lines = [
+        "",
+        f"  mass                 {sizing.mass:.4g} kg  ({sizing.n_rotors} rotors)",
+        f"  thrust/weight        {sizing.thrust_to_weight:.4g}",
+        f"  max thrust           {sizing.max_thrust:.1f} N   "
+        f"({sizing.thrust_per_rotor:.1f} N/rotor at hover)",
+        f"  hover rotor speed    {sizing.omega_hover:.1f} rad/s",
+        f"  hover throttle       {sizing.hover_throttle:.4f}   -> MPC_THR_HOVER",
+        f"  motorConstant        {sizing.motor_constant:.6g}",
+        f"  maxRotVelocity       {MAX_ROT_VELOCITY:.0f}   (pinned to SIM_GZ_EC_MAX)",
+        "",
+        f"  Assumes SIM_GZ_EC_MIN={EC_MIN:.0f}, SIM_GZ_EC_MAX={EC_MAX:.0f}, "
+        f"as the gz multirotor airframes set them.",
+        "",
+    ]
+    if prop_diameter:
+        lines += disc_loading_lines(sizing, prop_diameter, prop_inches) + [""]
+    for w in list(envelope_warnings(sizing)) + list(extra_warnings):
+        lines.append(f"WARNING: {w}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
+# SDF reading -- parse to understand, edit textually to preserve the file
+# --------------------------------------------------------------------------
+
+
+def strip_ns(tag):
+    return tag.rsplit("}", 1)[-1]
+
+
+def find_model(root):
+    for elem in root.iter():
+        if strip_ns(elem.tag) == "model":
+            return elem
+    raise SizingError("no <model> element in the SDF")
+
+
+def child_text(elem, name, default=None):
+    for c in elem:
+        if strip_ns(c.tag) == name:
+            return (c.text or "").strip()
+    return default
+
+
+def resolve_model_sdf(path):
+    """Accept a model directory or a model.sdf, return the sdf path."""
+    path = Path(path).expanduser()
+    if path.is_dir():
+        sdf = path / "model.sdf"
+        if not sdf.is_file():
+            raise SizingError(f"{path} has no model.sdf")
+        return sdf
+    if path.is_file():
+        return path
+    raise SizingError(f"no such model: {path}")
+
+
+def search_paths(model_sdf):
+    """Where an `include`d model:// URI might live."""
+    roots = [model_sdf.resolve().parent.parent]
+    for entry in os.environ.get("GZ_SIM_RESOURCE_PATH", "").split(os.pathsep):
+        if entry:
+            roots.append(Path(entry))
+    return roots
+
+
+def collect_masses(model_sdf, _seen=None):
+    """Total mass of a model, following `include merge` into other models.
+
+    Gravity acts on every link, so the rotor links count too: sizing on
+    base_link alone quietly under-thrusts the vehicle.
+    """
+    _seen = _seen if _seen is not None else set()
+    resolved = model_sdf.resolve()
+    if resolved in _seen:
+        return 0.0, []
+    _seen.add(resolved)
+
+    model = find_model(ET.parse(resolved).getroot())
+    total = 0.0
+    parts = []
+    for link in model:
+        if strip_ns(link.tag) != "link":
+            continue
+        for inertial in link:
+            if strip_ns(inertial.tag) != "inertial":
+                continue
+            mass = child_text(inertial, "mass")
+            if mass is not None:
+                total += float(mass)
+                parts.append((link.get("name", "?"), float(mass)))
+
+    for inc in model:
+        if strip_ns(inc.tag) != "include":
+            continue
+        uri = child_text(inc, "uri", "")
+        if not uri.startswith("model://"):
+            continue
+        name = uri[len("model://"):]
+        for root in search_paths(resolved):
+            candidate = root / name / "model.sdf"
+            if candidate.is_file():
+                sub_total, sub_parts = collect_masses(candidate, _seen)
+                total += sub_total
+                parts += sub_parts
+                break
+        else:
+            raise SizingError(
+                f"cannot resolve {uri}, included by {resolved}. The total mass is not "
+                f"knowable without it -- put the included model's directory on "
+                f"GZ_SIM_RESOURCE_PATH.")
+    return total, parts
+
+
+def motor_plugins(model):
+    return [p for p in model
+            if strip_ns(p.tag) == "plugin" and p.get("filename") == MOTOR_PLUGIN]
+
+
+def inspect_multirotor(model_sdf):
+    """Validate that this really is a pure multirotor, and report its rotors."""
+    model = find_model(ET.parse(model_sdf).getroot())
+
+    for plugin in model:
+        if strip_ns(plugin.tag) != "plugin":
+            continue
+        why = NOT_A_MULTIROTOR.get(plugin.get("filename", ""))
+        if why:
+            raise SizingError(
+                f"{model_sdf} is not a pure multirotor: it has {why}. Sizing every rotor "
+                f"from m*g/N assumes the rotors carry all of the weight, equally.")
+
+    motors = motor_plugins(model)
+    if not motors:
+        raise SizingError(
+            f"{model_sdf} has no {MOTOR_PLUGIN} plugins -- nothing to size.")
+    if len(motors) < 3:
+        raise SizingError(f"found {len(motors)} rotors; a multirotor needs at least 3")
+
+    constants = {child_text(m, "motorConstant") for m in motors}
+    if len(constants) > 1:
+        raise SizingError(
+            f"the rotors do not share one motorConstant ({', '.join(sorted(constants))}). "
+            f"Non-uniform rotors are not supported: the mixer assumes equal authority.")
+
+    # Tilted rotors (omnicopter-style) do not put their thrust along -z, so
+    # m*g/N is the wrong share. Poses live in the model that owns the links,
+    # which may be an included one.
+    for link_name in [child_text(m, "linkName") for m in motors]:
+        pose = find_link_pose(model_sdf, link_name)
+        if pose is None:
+            continue
+        rpy = pose[3:]
+        if any(abs(v) > 1e-6 for v in rpy):
+            raise SizingError(
+                f"rotor link '{link_name}' is tilted (rpy {rpy}). Non-planar rotors do not "
+                f"share the weight equally and are out of scope for this tool.")
+
+    return motors
+
+
+def find_link_pose(model_sdf, link_name, _seen=None):
+    _seen = _seen if _seen is not None else set()
+    resolved = model_sdf.resolve()
+    if resolved in _seen:
+        return None
+    _seen.add(resolved)
+
+    model = find_model(ET.parse(resolved).getroot())
+    for link in model:
+        if strip_ns(link.tag) == "link" and link.get("name") == link_name:
+            pose = child_text(link, "pose")
+            return [float(v) for v in pose.split()] if pose else None
+
+    for inc in model:
+        if strip_ns(inc.tag) != "include":
+            continue
+        uri = child_text(inc, "uri", "")
+        if not uri.startswith("model://"):
+            continue
+        for root in search_paths(resolved):
+            candidate = root / uri[len("model://"):] / "model.sdf"
+            if candidate.is_file():
+                found = find_link_pose(candidate, link_name, _seen)
+                if found is not None:
+                    return found
+                break
+    return None
+
+
+# --------------------------------------------------------------------------
+# SDF writing
+# --------------------------------------------------------------------------
+
+
+def sub_once(text, pattern, replacement, what):
+    text, n = re.subn(pattern, replacement, text, count=1)
+    if n != 1:
+        raise SizingError(f"could not rewrite {what}: expected exactly one match")
+    return text
+
+
+def replace_tag_all(text, tag, value):
+    """Set every occurrence of <tag> to value, returning the old values."""
+    old = re.findall(rf"<{tag}>([^<]*)</{tag}>", text)
+    text = re.sub(rf"<{tag}>[^<]*</{tag}>", f"<{tag}>{value}</{tag}>", text)
+    return text, old
+
+
+def fmt(x):
+    return repr(float(x))
+
+
+# --------------------------------------------------------------------------
+# generate
+# --------------------------------------------------------------------------
+
+
+LAUNCH_TEMPLATE = """#!/usr/bin/env bash
+# Fly {name} against a stock PX4 SITL build, with no PX4 source changes.
+#
+# The model lives outside the PX4 tree, so gz has to be started first and told
+# where to find it -- otherwise PX4 re-sources gz_env.sh and clobbers
+# PX4_GZ_MODELS on its way past.
+set -euo pipefail
+
+PX4_DIR="${{PX4_DIR:-{px4_dir}}}"
+BUILD="$PX4_DIR/build/px4_sitl_default"
+MODELS_DIR="$(cd "$(dirname "${{BASH_SOURCE[0]}}")" && pwd)"
+
+if [ ! -x "$BUILD/bin/px4" ]; then
+	echo "no PX4 SITL build at $BUILD -- run 'make px4_sitl' there, or set PX4_DIR" >&2
+	exit 1
+fi
+
+# gz_env.sh appends to these, so they must exist under `set -u`.
+export GZ_SIM_RESOURCE_PATH="${{GZ_SIM_RESOURCE_PATH:-}}"
+export GZ_SIM_SYSTEM_PLUGIN_PATH="${{GZ_SIM_SYSTEM_PLUGIN_PATH:-}}"
+export DYLD_FALLBACK_LIBRARY_PATH="${{DYLD_FALLBACK_LIBRARY_PATH:-}}"
+# shellcheck disable=SC1091
+source "$BUILD/rootfs/gz_env.sh"
+export GZ_SIM_RESOURCE_PATH="$GZ_SIM_RESOURCE_PATH:$MODELS_DIR"
+
+gz sim -r -s "$PX4_GZ_WORLDS/default.sdf" </dev/null &
+sleep 8
+
+export PX4_GZ_MODELS="$MODELS_DIR"
+export PX4_SIM_MODEL="gz_{name}"
+export PX4_SYS_AUTOSTART={autostart}
+
+# Sized for {mass:g} kg at T/W {twr:g}.
+export PX4_PARAM_MPC_THR_HOVER={hover:.4f}
+# Uncomment if a ground station on this host grabs MANUAL_CONTROL and trips an
+# RC-loss failsafe during headless runs.
+# export PX4_PARAM_COM_RC_IN_MODE=4
+
+cd "$BUILD/rootfs"
+exec "$BUILD/bin/px4"
+"""
+
+
+def model_name(mass):
+    return f"{DONOR}_{f'{mass:g}'.replace('.', 'p')}kg"
+
+
+def generate(args):
+    donor_wrapper = MODELS / DONOR
+    donor_base = MODELS / f"{DONOR}_base"
+    if not (donor_wrapper / "model.sdf").is_file():
+        raise SizingError(f"donor model missing: {donor_wrapper}")
+
+    stock_total, stock_parts = collect_masses(donor_base / "model.sdf")
+    stock_base_mass = dict(stock_parts)["base_link"]
+    rotor_mass = stock_total - stock_base_mass
+
+    if args.mass <= rotor_mass:
+        raise SizingError(
+            f"mass must exceed the {rotor_mass:.4g} kg of rotor links carried over "
+            f"from the {DONOR}")
+
+    donor_motors = motor_plugins(
+        find_model(ET.parse(donor_wrapper / "model.sdf").getroot()))
+    sizing = Sizing(args.mass, args.thrust_to_weight, len(donor_motors))
+
+    name = model_name(args.mass)
+    base_name = f"{name}_base"
+    out_dir = Path(args.output_dir).expanduser().resolve()
+    dst_wrapper = out_dir / name
+    dst_base = out_dir / base_name
+    for d in (dst_wrapper, dst_base):
+        if d.exists():
+            raise SizingError(f"{d} already exists; move it aside or pick another "
+                              f"--output_dir")
+
+    # base_link absorbs the difference; the rotor links are real props and stay
+    # as they are, so that `mass` is the vehicle's total, not base_link's.
+    base_mass = args.mass - rotor_mass
+    ratio = base_mass / stock_base_mass
+    scale = ratio ** (1.0 / 3.0) if args.geometric else 1.0
+    inertia_scale = ratio * scale ** 2
+
+    # ---- base model: mass, inertia, and (geometric only) rotor arms --------
+    shutil.copytree(donor_base, dst_base)
+    sdf = (dst_base / "model.sdf").read_text()
+    sdf = sub_once(sdf, rf"<model name=(['\"]){DONOR}_base\1>",
+                   f"<model name='{base_name}'>", "the base model name")
+
+    head, tail = sdf.split("</inertial>", 1)  # the first inertial is base_link's
+    head = sub_once(head, r"<mass>[^<]*</mass>", f"<mass>{fmt(base_mass)}</mass>",
+                    "base_link mass")
+    for tag in ("ixx", "iyy", "izz"):
+        head = sub_once(
+            head, rf"<{tag}>([^<]*)</{tag}>",
+            lambda m, t=tag: f"<{t}>{fmt(float(m.group(1)) * inertia_scale)}</{t}>",
+            f"base_link {tag}")
+    sdf = head + "</inertial>" + tail
+
+    if args.geometric:
+        for link_name in [child_text(m, "linkName") for m in donor_motors]:
+            pose = find_link_pose(donor_base / "model.sdf", link_name)
+            # Rewrite inside the link's own block so the arm visuals, which share
+            # these coordinates, are left alone.
+            match = re.search(rf"<link name=[\"']{link_name}[\"']>.*?</link>", sdf, re.S)
+            if not match:
+                raise SizingError(f"cannot find link {link_name} in the base model")
+            block = match.group(0)
+            new_pose = " ".join(f"{v * scale:.6f}" for v in pose[:3]) + " 0 0 0"
+            new_block = sub_once(block, r"<pose>[^<]*</pose>",
+                                 f"<pose>{new_pose}</pose>", f"{link_name} pose")
+            sdf = sdf.replace(block, new_block, 1)
+    (dst_base / "model.sdf").write_text(sdf)
+
+    cfg = (dst_base / "model.config").read_text()
+    cfg = sub_once(cfg, rf"<name>{DONOR}_base</name>", f"<name>{base_name}</name>",
+                   "the base model.config name")
+    (dst_base / "model.config").write_text(cfg)
+
+    # ---- wrapper model: the rotor constants -------------------------------
+    shutil.copytree(donor_wrapper, dst_wrapper)
+    sdf = (dst_wrapper / "model.sdf").read_text()
+    sdf = sub_once(sdf, rf"<model name=(['\"]){DONOR}\1>", f"<model name='{name}'>",
+                   "the model name")
+    sdf = sdf.replace(f"model://{DONOR}_base", f"model://{base_name}")
+    sdf, _ = replace_tag_all(sdf, "motorConstant", fmt(sizing.motor_constant))
+    sdf, _ = replace_tag_all(sdf, "maxRotVelocity", fmt(MAX_ROT_VELOCITY))
+    if args.geometric:
+        # momentConstant has units of length: yaw torque = momentConstant *
+        # thrust. Scaling the arms without scaling it starves yaw authority,
+        # which shows up as a slow heading wallow that a hover test misses.
+        moment = float(child_text(donor_motors[0], "momentConstant"))
+        sdf, _ = replace_tag_all(sdf, "momentConstant", fmt(moment * scale))
+    (dst_wrapper / "model.sdf").write_text(sdf)
+
+    cfg = (dst_wrapper / "model.config").read_text()
+    cfg = sub_once(cfg, rf"<name>{DONOR}</name>", f"<name>{name}</name>",
+                   "the model.config name")
+    (dst_wrapper / "model.config").write_text(cfg)
+
+    launch = dst_wrapper.parent / "launch.sh"
+    launch.write_text(LAUNCH_TEMPLATE.format(
+        name=name, px4_dir=guess_px4_dir(), autostart=4001,
+        mass=args.mass, twr=args.thrust_to_weight, hover=sizing.hover_throttle))
+    launch.chmod(0o755)
+
+    extra = []
+    if args.geometric:
+        extra.append(
+            "geometric scaling moves the rotor arms but not the meshes, so the model "
+            "will look wrong in the GUI. Its physics are right; its picture is not.")
+
+    print(f"generated {name} from the stock {DONOR}")
+    print(summary(sizing, DONOR_PROP_DIAMETER, 13, extra))
+    print(f"  base_link  {stock_base_mass:g} -> {base_mass:.6g} kg "
+          f"(inertia x {inertia_scale:.4g})")
+    print(f"  rotors     {rotor_mass:.6g} kg, carried over unchanged")
+    if args.geometric:
+        print(f"  geometry   arms x {scale:.6g}, momentConstant x {scale:.6g}")
+    else:
+        print("  geometry   untouched -- this is the scaling that was flown")
+    print()
+    print(f"  {dst_wrapper}")
+    print(f"  {dst_base}")
+    print(f"  {launch}")
+    print()
+    print(f"Fly it:  {launch}")
+    return 0
+
+
+def guess_px4_dir():
+    """This repo is normally PX4-Autopilot/Tools/simulation/gz."""
+    for parent in HERE.parents:
+        if (parent / "Tools" / "simulation" / "gz").resolve() == HERE.resolve():
+            return str(parent)
+    return "$HOME/PX4-Autopilot"
+
+
+# --------------------------------------------------------------------------
+# patch
+# --------------------------------------------------------------------------
+
+
+def patch(args):
+    model_sdf = resolve_model_sdf(args.model)
+    motors = inspect_multirotor(model_sdf)
+    mass, parts = collect_masses(model_sdf)
+
+    if mass <= 0:
+        raise SizingError(
+            f"{model_sdf} declares no link masses. patch never changes mass -- if you "
+            f"want a model built at a mass you name, use `thrust-sizing generate`.")
+
+    if args.mass is not None and abs(args.mass - mass) > 0.01 * mass:
+        raise SizingError(
+            f"--mass {args.mass:g} disagrees with the model's own {mass:.4g} kg. patch "
+            f"sizes thrust for the vehicle as it stands and never changes its mass; "
+            f"drop --mass, or use `thrust-sizing generate` to build one at {args.mass:g} kg.")
+
+    sizing = Sizing(mass, args.thrust_to_weight, len(motors))
+
+    text = model_sdf.read_text()
+    new_text, old_k = replace_tag_all(text, "motorConstant", fmt(sizing.motor_constant))
+    new_text, old_w = replace_tag_all(new_text, "maxRotVelocity", fmt(MAX_ROT_VELOCITY))
+
+    dst = Path(args.output).expanduser() if args.output else model_sdf
+    if dst.resolve() == model_sdf.resolve():
+        backup = model_sdf.with_suffix(model_sdf.suffix + ".bak")
+        backup.write_text(text)
+        dst = model_sdf
+    else:
+        backup = None
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(new_text)
+
+    verb = "patched" if backup else "sized"
+    print(f"{verb} {model_sdf}  ({len(motors)} rotors)")
+    print()
+    print(f"  mass read from the model: {mass:.6g} kg")
+    for name, m in parts:
+        print(f"    {name:<12} {m:.6g} kg")
+    print()
+    print(f"  motorConstant   {old_k[0]} -> {fmt(sizing.motor_constant)}")
+    print(f"  maxRotVelocity  {old_w[0]} -> {fmt(MAX_ROT_VELOCITY)}")
+    print(summary(
+        sizing,
+        args.prop_diameter,
+        None,
+        ["your inertia is untouched, by design -- it is real and this tool has no "
+         "business guessing at it. The stock-gains guarantee does not carry over: "
+         "expect a heavier vehicle to hold heading more sluggishly, yaw worst of all."],
+    ))
+    if backup:
+        print(f"  original saved to {backup}")
+    if dst != model_sdf:
+        print(f"  written to {dst}")
+    return 0
+
+
+# --------------------------------------------------------------------------
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="thrust-sizing",
+        description="Size a gz multirotor's rotors so it hovers in PX4 SITL.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="examples:\n"
+               "  thrust-sizing generate --mass 25 --thrust_to_weight 2\n"
+               "  thrust-sizing patch ~/my_model --thrust_to_weight 2\n")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    gen = sub.add_parser(
+        "generate", help=f"build a {DONOR}-derived model at a mass you name",
+        description=f"Clone the {DONOR} and rebuild it at a mass you name. Verified to "
+                    f"fly on stock PX4 gains.")
+    gen.add_argument("--mass", type=float, required=True,
+                     help="total vehicle mass in kg")
+    gen.add_argument("--thrust_to_weight", type=float, required=True,
+                     help="thrust-to-weight ratio at full throttle")
+    gen.add_argument("--output_dir", default=".",
+                     help="where to write the model directories (default: .)")
+    gen.add_argument("--geometric", action="store_true",
+                     help="scale the arms too (lengths x mass^(1/3)) instead of "
+                          "keeping the stock geometry. Flies, but not the scaling "
+                          "that was verified.")
+    gen.set_defaults(func=generate)
+
+    pat = sub.add_parser(
+        "patch", help="rewrite the rotor constants of a multirotor SDF you have",
+        description="Rewrite an existing pure-multirotor model's rotor constants in "
+                    "place. Mass and inertia are left alone.")
+    pat.add_argument("model", help="model directory or model.sdf")
+    pat.add_argument("--thrust_to_weight", type=float, required=True,
+                     help="thrust-to-weight ratio at full throttle")
+    pat.add_argument("--mass", type=float, default=None,
+                     help="cross-check against the mass the model declares")
+    pat.add_argument("--output", default=None,
+                     help="write here instead of editing in place")
+    pat.add_argument("--prop_diameter", type=float, default=None,
+                     help="propeller diameter in metres, to get a disc-loading "
+                          "plausibility check")
+    pat.set_defaults(func=patch)
+
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except SizingError as exc:
+        print(f"thrust-sizing: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
