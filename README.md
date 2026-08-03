@@ -33,3 +33,62 @@ The following arguments can be passed:
 `--dryrun` A boolean variable that can be set when running testcases. It will not provide any interactivity and will not start Gazebo simulation.
 
 `--headless` A boolean variable providing the ability to run in headless (server-only) mode. This is the [mode of operation in macOS](https://gazebosim.org/docs/harmonic/getstarted#macos), and is more suitable for container use.
+
+## Sizing a multirotor's rotors: `thrust-sizing`
+
+Every model in this repo is sized for its own mass. Give one a heavier vehicle
+and it sits on the ground with the motors saturated — a 25 kg x500 reaches
+0.04 m. Mass is not what sets thrust; `motorConstant` is, and it has to be
+solved for.
+
+`thrust-sizing` does that solve. You state a mass and a thrust-to-weight ratio;
+it writes the rotor constants that deliver them.
+
+```shell
+./thrust-sizing generate --mass 25 --thrust_to_weight 2
+./thrust-sizing patch ~/my_model --thrust_to_weight 2
+```
+
+`generate` clones the x500 and rebuilds it at your mass, scaling inertia with
+mass and leaving the geometry alone. That combination was flown in SITL at
+12.5× the stock mass and is indistinguishable from the stock x500 on stock PX4
+gains. It writes `<name>/`, `<name>_base/` and a runnable `launch.sh` into
+`--output_dir` (default `.`).
+
+`patch` rewrites the rotor constants of a pure-multirotor model you already
+have, in place, keeping a `.bak`. Your mass and inertia are left alone, so
+thrust is sized but the attitude loop is yours: a heavy vehicle on stock gains
+holds heading sluggishly, yaw worst of all.
+
+Both modes print the derived hover throttle — feed it to `MPC_THR_HOVER` — and
+a disc-loading figure. The latter is the honesty check: a 25 kg x500 needs
+716 N/m², where real heavy-lift multirotors run 100–200. The tool will build
+it, and say plainly that no such propeller exists. This is SITL plant sizing,
+not a buildable aircraft.
+
+The following arguments can be passed:
+
+`--mass` Total vehicle mass in kg. Required by `generate`. Optional for
+`patch`, where it is only a cross-check: `patch` reads the mass the model
+declares and never changes it.
+
+`--thrust_to_weight` Thrust-to-weight ratio at full throttle. Required. Hover
+throttle is derived from it, not typed — the two determine each other, but only
+one of them means anything outside SITL.
+
+`--output_dir` Where `generate` writes its model directories. Default `.`.
+
+`--geometric` Makes `generate` scale the arms as well (lengths × mass^⅓)
+rather than keeping the stock geometry. Also scales `momentConstant`, which is
+a length: without that, yaw authority collapses into a slow heading wallow that
+a hover test will not catch. Flies, but it is not the scaling that was verified.
+
+`--output` Makes `patch` write to a new file instead of editing in place.
+
+`--prop_diameter` Propeller diameter in metres, so `patch` can print the
+disc-loading check. An SDF does not reliably say how big its props are, so
+`patch` reports thrust per rotor only unless you supply this.
+
+Non-multirotors are refused rather than mis-sized: sizing every rotor from
+`m·g/N` assumes the rotors carry all of the weight, equally, which a wing, a
+hull, or a tilted rotor all break.
