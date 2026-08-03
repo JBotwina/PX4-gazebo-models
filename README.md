@@ -92,3 +92,7 @@ disc-loading check. An SDF does not reliably say how big its props are, so
 Non-multirotors are refused rather than mis-sized: sizing every rotor from
 `m·g/N` assumes the rotors carry all of the weight, equally, which a wing, a
 hull, or a tilted rotor all break.
+
+[THRUST-SIZING.md](THRUST-SIZING.md) is the design note — the equations, why
+the other rotor parameters are deliberately left alone, and the SITL runs the
+guarantee rests on.

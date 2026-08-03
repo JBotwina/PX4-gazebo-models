@@ -41,8 +41,11 @@ MODELS = HERE / "models"
 
 G = 9.80665
 
-# PX4 defaults for SIM_GZ_EC_MIN / SIM_GZ_EC_MAX. gz_bridge maps the normalised
-# actuator output onto this rotor-speed range verbatim.
+# SIM_GZ_EC_MIN / SIM_GZ_EC_MAX, onto which gz_bridge maps the normalised
+# actuator output verbatim. These are not module defaults: the multirotor
+# airframes set them, e.g. init.d-posix/airframes/4001_gz_x500. Generated
+# models launch under 4001, so generate mode's assumption is guaranteed;
+# patch mode's users pick their own airframe.
 EC_MIN = 150.0
 EC_MAX = 1000.0
 
@@ -169,7 +172,8 @@ def summary(sizing, prop_diameter=None, prop_inches=None, extra_warnings=()):
         f"  motorConstant        {sizing.motor_constant:.6g}",
         f"  maxRotVelocity       {MAX_ROT_VELOCITY:.0f}   (pinned to SIM_GZ_EC_MAX)",
         "",
-        f"  Assumes SIM_GZ_EC_MIN={EC_MIN:.0f}, SIM_GZ_EC_MAX={EC_MAX:.0f} (PX4 defaults).",
+        f"  Assumes SIM_GZ_EC_MIN={EC_MIN:.0f}, SIM_GZ_EC_MAX={EC_MAX:.0f}, "
+        f"as the gz multirotor airframes set them.",
         "",
     ]
     if prop_diameter:
