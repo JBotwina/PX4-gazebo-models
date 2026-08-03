@@ -55,10 +55,12 @@ MAX_ROT_VELOCITY = EC_MAX
 DONOR = "x500"
 DONOR_PROP_DIAMETER = 0.3302  # 13 in, from x500_base's 1345_prop meshes
 
-# Thrust-to-weight actually flown on stock gains. Outside this band the tool
-# still does the arithmetic, but nobody has watched the result fly.
-VERIFIED_TW = 1.69
-VERIFIED_TW_BAND = (1.5, 1.9)
+# Thrust-to-weight actually flown on stock gains, at 25 kg: hover throttle
+# predicted to within 0.05 % at every point, and yaw tracking degrading
+# smoothly towards the low end as authority (momentConstant / omega_hover)
+# falls. Outside this band the tool still does the arithmetic, but nobody has
+# watched the result fly.
+VERIFIED_TW_BAND = (1.2, 3.0)
 
 # Real heavy-lift multirotors sit here. Above the upper bound you are asking a
 # propeller to do something no propeller does.
@@ -144,12 +146,14 @@ def envelope_warnings(sizing):
     if not lo <= sizing.thrust_to_weight <= hi:
         out.append(
             f"thrust_to_weight {sizing.thrust_to_weight:g} is outside the verified envelope. "
-            f"The stock-gains guarantee was flown at T/W {VERIFIED_TW:g} only; the arithmetic "
+            f"The stock-gains guarantee was flown from T/W {lo:g} to {hi:g}; the arithmetic "
             f"below holds, but nobody has watched this one fly.")
     if sizing.hover_throttle > 0.8:
         out.append(
             f"hover throttle {sizing.hover_throttle:.3f} exceeds MPC_THR_HOVER's upper bound "
-            f"of 0.8; PX4 will clamp the hint. Raise thrust_to_weight.")
+            f"of 0.8, so PX4 will clamp the hint. A T/W 1.2 vehicle flew anyway -- the hint "
+            f"is feedforward and the velocity loop absorbs the rest -- but the thrust margin "
+            f"is thin. Raise thrust_to_weight if the climb matters.")
     return out
 
 

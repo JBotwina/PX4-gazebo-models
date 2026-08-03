@@ -251,3 +251,20 @@ def test_patch_refuses_anything_that_is_not_a_pure_multirotor(model):
 @pytest.mark.parametrize("model", ["x500", "px4vision"])
 def test_patch_accepts_the_stock_multirotors(model):
     assert len(ts.inspect_multirotor(MODELS / model / "model.sdf")) == 4
+
+
+# ------------------------------------------------------------------ envelope
+
+
+@pytest.mark.parametrize("thrust_to_weight", [1.2, 1.69, 2.5, 3.0])
+def test_the_flown_envelope_warns_about_nothing(thrust_to_weight):
+    """Every one of these was flown at 25 kg on stock gains."""
+    sizing = ts.Sizing(25.0, thrust_to_weight, 4)
+    envelope = [w for w in ts.envelope_warnings(sizing) if "verified envelope" in w]
+    assert envelope == []
+
+
+@pytest.mark.parametrize("thrust_to_weight", [1.1, 4.0])
+def test_outside_the_flown_envelope_says_so(thrust_to_weight):
+    sizing = ts.Sizing(25.0, thrust_to_weight, 4)
+    assert any("verified envelope" in w for w in ts.envelope_warnings(sizing))

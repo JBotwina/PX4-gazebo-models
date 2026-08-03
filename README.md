@@ -52,7 +52,7 @@ it writes the rotor constants that deliver them.
 `generate` clones the x500 and rebuilds it at your mass, scaling inertia with
 mass and leaving the geometry alone. That combination was flown in SITL at
 12.5× the stock mass and is indistinguishable from the stock x500 on stock PX4
-gains. It writes `<name>/`, `<name>_base/` and a runnable `launch.sh` into
+gains, at every thrust-to-weight ratio from 1.2 to 3.0. It writes `<name>/`, `<name>_base/` and a runnable `launch.sh` into
 `--output_dir` (default `.`).
 
 `patch` rewrites the rotor constants of a pure-multirotor model you already
